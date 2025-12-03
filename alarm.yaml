@@ -1,0 +1,207 @@
+esphome:
+  name: alarm
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+# Enable logging
+logger:
+
+# Enable Home Assistant API
+api:
+  password: ""
+
+ota:
+  - platform: esphome
+    password: ""
+
+wifi:
+  ssid: "tabor baby"
+  password: "royallotus"
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: "Alarm Fallback Hotspot"
+    password: "WSbRgSEhNW9u"
+
+captive_portal:
+
+web_server:
+  version: 3
+  sorting_groups:
+    - id: sorting_group_alarm
+      name: "Alarm Settings"
+      sorting_weight: 10
+
+light:
+  - platform: monochromatic
+    name: "Alarm Light"
+    output: alarm_light_output
+    id: alarm_light
+  - platform: esp32_rmt_led_strip
+    name: "pixel"
+    id: pixel_light
+    chipset: WS2812
+    rgb_order: RGB
+    pin: GPIO33
+    num_leds: 1
+    effects:
+      - addressable_rainbow:
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      then:
+        - if:
+            all:
+              - lambda: "return id(pixel_light).remote_values.get_red() > 0.99;"
+              - lambda: "return id(pixel_light).remote_values.get_green() > 0.99;"
+              - lambda: "return id(pixel_light).remote_values.get_blue() > 0.99;"
+            then:
+              - light.control:
+                  id: pixel_light
+                  red: 1.0
+                  green: 0.69
+                  blue: 0.36
+
+# Input for setting alarm time
+text_sensor:
+  - platform: template
+    name: "Alarm Time"
+    id: alarm_time_display
+    web_server:
+      sorting_weight: 1
+      sorting_group_id: sorting_group_alarm
+
+switch:
+  - platform: gpio
+    name: "Alarm Light Override"
+    id: alarm_light_override
+    pin: GPIO9
+  - platform: gpio
+    pin: GPIO6
+    id: ain2_low
+  - platform: template
+    name: "Alarm Enabled"
+    id: alarm_enabled
+    optimistic: true
+    web_server:
+      sorting_weight: 0
+      sorting_group_id: sorting_group_alarm
+  - platform: gpio
+    name: "RGB Power"
+    pin: GPIO21
+
+output:
+  - platform: ledc
+    id: alarm_light_output
+    pin: GPIO5
+    frequency: 4000Hz
+
+# Time component for alarm scheduling
+time:
+  - platform: homeassistant
+    id: homeassistant_time
+    on_time:
+      seconds: 0
+      minutes: "*"
+      then:
+        script.execute: check_alarm
+
+# Number input for alarm hour and minute
+number:
+  - platform: template
+    name: "Alarm Hour"
+    id: alarm_hour
+    min_value: 0
+    max_value: 23
+    step: 1
+    initial_value: 7
+    restore_value: true
+    optimistic: true
+    mode: box
+    web_server:
+      sorting_weight: 2
+      sorting_group_id: sorting_group_alarm
+  - platform: template
+    name: "Alarm Minute"
+    id: alarm_minute
+    min_value: 0
+    max_value: 59
+    step: 1
+    initial_value: 0
+    restore_value: true
+    optimistic: true
+    mode: box
+    web_server:
+      sorting_weight: 3
+      sorting_group_id: sorting_group_alarm
+
+# Script for gradual brightness increase
+script:
+  - id: sunrise_alarm
+    then:
+      - logger.log: "Starting sunrise alarm - 15 minute fade"
+      - repeat:
+          count: 90  # 15 minutes * 6 steps per minute
+          then:
+            - light.turn_on:
+                id: alarm_light
+                brightness: !lambda |-
+                  static int step = 0;
+                  step++;
+                  float brightness = (float)step / 90.0;
+                  return brightness;
+            - delay: 10s  # Wait 10 seconds between steps
+
+# Additional scripts for alarm control
+  - id: start_alarm
+    then:
+      - if:
+          condition:
+            - switch.is_on: alarm_enabled
+          then:
+            - switch.turn_on: alarm_light_override
+            - script.execute: sunrise_alarm
+          else:
+            - logger.log: "Alarm is disabled"
+  - id: stop_alarm
+    then:
+      - script.stop: sunrise_alarm
+      - light.turn_off: alarm_light
+  - id: check_alarm
+    then:
+      - lambda: |-
+          auto time = id(homeassistant_time).now();
+          float alarm_hour_f = id(alarm_hour).state;
+          float alarm_minute_f = id(alarm_minute).state;
+          int alarm_hour = (int)alarm_hour_f;
+          int alarm_minute = (int)alarm_minute_f;
+          
+          // Calculate 15 minutes before alarm time
+          int wake_minute = alarm_minute - 15;
+          int wake_hour = alarm_hour;
+          
+          if (wake_minute < 0) {
+            wake_minute += 60;
+            wake_hour -= 1;
+          }
+          if (wake_hour < 0) {
+            wake_hour = 23;
+          }
+          
+          // Check if current time matches wake time
+          if (time.hour == wake_hour && time.minute == wake_minute) {
+            ESP_LOGI("alarm", "Wake time reached! Starting sunrise alarm");
+            id(start_alarm).execute();
+          }
+  - id: pixel_control
+    then:
+      - if:
+          condition:
+            or:
+              - light.is_on: pixel_light
+          then:
+            - light.turn_off: pixel_light
+          else:
+            - light.turn_on: pixel_light
